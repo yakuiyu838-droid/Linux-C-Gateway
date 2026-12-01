@@ -21,10 +21,21 @@
 #include "control.h"
 #include "cJSON.h"
 #include "proto.h"
+#include "mqtt.h"
 
 #define MAX_CLIENTS        1024
 #define PUSH_INTERVAL_SEC  2        // 订阅推送周期（秒）
 #define MAX_HISTORY_LIMIT  100      // 单次历史查询条数上限，防恶意超大 limit 拖垮内存
+
+// ================= 心跳保活 =================
+#define HEARTBEAT_TIMEOUT_SEC        10   // 客户端超过这么久没任何动静就回收
+#define HEARTBEAT_CHECK_INTERVAL_SEC 2    // 每 2 秒扫一遍超时连接（独立 timerfd）
+
+// ================= 阈值告警 =================
+// 默认阈值 + 迟滞带（hysteresis）：避免传感器在阈值附近抖动时反复告警/恢复刷屏
+#define DEFAULT_ALARM_TEMP_HIGH 30.0
+#define DEFAULT_ALARM_HUM_HIGH  70.0
+#define ALARM_HYSTERESIS        1.0
 
 // ================= 优雅退出 =================
 static volatile sig_atomic_t g_running = 1;
@@ -40,7 +51,7 @@ static void handle_signal(int sig)
 static uint64_t g_next_session_id = 1;
 
 // ================= 数据接收缓冲区 =================
-char serial_rx_buf[4096];
+char serial_rx_buf[4096]; 
 int  serial_rx_len = 0;
 
 typedef struct
@@ -50,6 +61,7 @@ typedef struct
     char     recv_buf[4096];
     int      buf_len;
     int      subscribed;   // 1 = 该客户端订阅了周期推送
+    time_t   last_active;  // 最后一次收到该客户端数据的时刻（心跳保活用）
     char     send_buf[8192];  // 发送缓冲：非阻塞 send 可能发不完，先缓存
     int      send_len;        // send_buf 里待发送的字节数
     int      want_write;      // 1 = 已注册 EPOLLOUT（缓冲没发完，等 socket 可写再发）
@@ -79,6 +91,12 @@ static double g_latest_temp = 0.0, g_latest_hum = 0.0;
 static int    g_latest_ts = 0;
 static int    g_has_latest = 0;
 
+// ================= 阈值告警状态 =================
+static double g_alarm_temp_high = DEFAULT_ALARM_TEMP_HIGH;  // 可运行时通过 threshold 指令改
+static double g_alarm_hum_high  = DEFAULT_ALARM_HUM_HIGH;
+static int    g_alarm_temp_active = 0;   // 1 = 温度当前处于告警态（用于边沿触发，防刷屏）
+static int    g_alarm_hum_active  = 0;
+
 // ================= 客户端槽位管理 =================
 static ClientContext *find_client(int fd)
 {
@@ -97,6 +115,7 @@ static ClientContext *alloc_client(int fd)
             memset(&clients[i], 0, sizeof(clients[i]));
             clients[i].fd = fd;
             clients[i].session_id = g_next_session_id++;
+            clients[i].last_active = time(NULL);   // 接入即算「活着」，从此刻起计心跳超时
             return &clients[i];
         }
     }
@@ -110,6 +129,7 @@ static void free_client(ClientContext *ctx)
     ctx->subscribed = 0;
     ctx->send_len = 0;
     ctx->want_write = 0;
+    ctx->last_active = 0;
 }
 
 // ================= 发送：缓冲 + EPOLLOUT =================
@@ -221,7 +241,10 @@ int init_server(int port)
 int init_timer(int interval_sec)
 {
     int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
-    if (tfd < 0) { perror("timerfd_create"); return -1; }
+    if (tfd < 0) 
+    { 
+        perror("timerfd_create"); return -1; 
+    }
 
     struct itimerspec its;
     its.it_interval.tv_sec  = interval_sec;
@@ -393,6 +416,109 @@ void push_latest_to_subscribers(int epfd)
     cJSON_Delete(root);
 }
 
+// ================= 阈值告警 / 上下线事件 广播 =================
+// 把一帧推给「所有在线客户端」（区别于 subscribe 只推订阅者）：告警和系统事件必须全体可见。
+// skip_fd >= 0 时跳过该连接（比如上线事件不通知当事人自己）。
+static void broadcast_to_all(int epfd, uint8_t type, const char *json, int skip_fd)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (clients[i].fd != -1 && clients[i].fd != skip_fd)
+            send_frame(clients[i].fd, type, json, epfd);
+    }
+}
+
+// 广播一条上下线系统事件：{"event":"online|offline","client":<session_id>}
+static void notify_event(int epfd, int skip_fd, const char *event, uint64_t client_id)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "event", event);
+    cJSON_AddNumberToObject(root, "client", (double)client_id);
+    char *str = cJSON_PrintUnformatted(root);
+    if (str)
+    {
+        broadcast_to_all(epfd, TYPE_EVENT, str, skip_fd);
+        cJSON_free(str);
+    }
+    cJSON_Delete(root);
+}
+
+// 广播一条告警/恢复：{"sensor":"temp|hum","state":"high|normal","value":..,"threshold":..,"ts":..}
+static void broadcast_alarm(int epfd, const char *sensor, const char *state, double value, double threshold)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "sensor", sensor);
+    cJSON_AddStringToObject(root, "state", state);
+    cJSON_AddNumberToObject(root, "value", value);
+    cJSON_AddNumberToObject(root, "threshold", threshold);
+    cJSON_AddNumberToObject(root, "ts", g_latest_ts);
+    char *str = cJSON_PrintUnformatted(root);
+    if (str)
+    {
+        printf("%s [%s] %s\n", strcmp(state, "high") == 0 ? "🚨 告警" : "✅ 恢复", sensor, str);
+        broadcast_to_all(epfd, TYPE_ALARM, str, -1);
+        cJSON_free(str);
+    }
+    cJSON_Delete(root);
+}
+
+// 每条新数据进来都调一次：只在「正常→超阈值」「超阈值→恢复」两个边沿广播，避免持续超限刷屏
+static void check_alarms(int epfd)
+{
+    if (!g_has_latest) return;
+
+    // 温度：超上限触发，回落到「阈值 - 迟滞带」以下才算恢复（迟滞防抖动）
+    if (g_latest_temp >= g_alarm_temp_high && !g_alarm_temp_active)
+    {
+        g_alarm_temp_active = 1;
+        broadcast_alarm(epfd, "temp", "high", g_latest_temp, g_alarm_temp_high);
+    }
+    else if (g_latest_temp <= g_alarm_temp_high - ALARM_HYSTERESIS && g_alarm_temp_active)
+    {
+        g_alarm_temp_active = 0;
+        broadcast_alarm(epfd, "temp", "normal", g_latest_temp, g_alarm_temp_high);
+    }
+
+    // 湿度：逻辑同上
+    if (g_latest_hum >= g_alarm_hum_high && !g_alarm_hum_active)
+    {
+        g_alarm_hum_active = 1;
+        broadcast_alarm(epfd, "hum", "high", g_latest_hum, g_alarm_hum_high);
+    }
+    else if (g_latest_hum <= g_alarm_hum_high - ALARM_HYSTERESIS && g_alarm_hum_active)
+    {
+        g_alarm_hum_active = 0;
+        broadcast_alarm(epfd, "hum", "normal", g_latest_hum, g_alarm_hum_high);
+    }
+}
+
+// 统一断开处理：删 epoll、关 fd、释放槽位、广播下线事件。所有断开路径都走这里，保证下线通知不漏发
+static void disconnect_client(ClientContext *ctx, int epfd, const char *why)
+{
+    int fd = ctx->fd;
+    uint64_t id = ctx->session_id;
+    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+    close(fd);
+    free_client(ctx);
+    printf("【网络】客户端 fd=%d 断开（%s）\n", fd, why);
+    notify_event(epfd, -1, "offline", id);
+}
+
+// 心跳超时清理：扫一遍所有连接，把超过 HEARTBEAT_TIMEOUT_SEC 没动静的回收掉
+static void check_heartbeats(int epfd)
+{
+    time_t now = time(NULL);
+    for (int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if (clients[i].fd != -1 && (now - clients[i].last_active) > HEARTBEAT_TIMEOUT_SEC)
+        {
+            printf("【心跳】客户端 fd=%d 超过 %d 秒无动静，回收连接\n",
+                   clients[i].fd, HEARTBEAT_TIMEOUT_SEC);
+            disconnect_client(&clients[i], epfd, "心跳超时");
+        }
+    }
+}
+
 // ================= 主函数 =================
 int main()
 {
@@ -402,12 +528,16 @@ int main()
 
     if (serial_init("/tmp/gw_tty_read") != 0) return -1;
     if (db_init("gateway.db") != 0) return -1;
+    mqtt_init("localhost", 1883);   // 上云通道，失败不致命（broker 没起网关照跑）
 
     int listen_fd = init_server(8888);
     if (listen_fd < 0) return -1;
 
-    int timer_fd = init_timer(PUSH_INTERVAL_SEC);
+    int timer_fd = init_timer(PUSH_INTERVAL_SEC);          // 订阅推送定时器
     if (timer_fd < 0) return -1;
+
+    int hb_fd = init_timer(HEARTBEAT_CHECK_INTERVAL_SEC);  // 心跳超时扫描定时器
+    if (hb_fd < 0) return -1;
 
     int epfd = epoll_create(1);
     if (epfd < 0) { perror("epoll_create"); return -1; }
@@ -430,10 +560,14 @@ int main()
     epoll_ctl(epfd, EPOLL_CTL_ADD, timer_fd, &ev);
 
     ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = hb_fd;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, hb_fd, &ev);
+
+    ev.events = EPOLLIN | EPOLLET;
     ev.data.fd = g_result_eventfd;
     epoll_ctl(epfd, EPOLL_CTL_ADD, g_result_eventfd, &ev);
 
-    printf("=== 网关启动（epoll + 线程池 + 查询/订阅推送 + 优雅退出） ===\n");
+    printf("=== 网关启动（epoll + 线程池 + 查询/订阅推送 + 阈值告警 + 心跳保活 + 上下线通知 + MQTT） ===\n");
     ThreadPool *pool = threadpool_create(3);
     if (pool == NULL)
     {
@@ -512,6 +646,8 @@ int main()
                                     g_latest_ts   = (int)time(NULL);
                                     g_has_latest  = 1;
                                     printf("  -> 已存入数据库\n");
+                                    check_alarms(epfd);            // 阈值判断：超限则全体广播告警
+                                    mqtt_publish_sensor(temp, hum); // 上云：publish 到 home/sensor/*
                                 }
                                 cJSON_Delete(root);
                             }
@@ -564,6 +700,9 @@ int main()
                     ev.events = EPOLLIN | EPOLLET;
                     ev.data.fd = c_fd;
                     epoll_ctl(epfd, EPOLL_CTL_ADD, c_fd, &ev);
+
+                    // 广播上线事件（skip 自己，不给自己发「你上线了」），让其它管理端看到有新端接入
+                    notify_event(epfd, c_fd, "online", ctx->session_id);
                 }
             }
             // 【分支 C】周期推送定时器到点
@@ -572,6 +711,13 @@ int main()
                 uint64_t exp;
                 while (read(timer_fd, &exp, sizeof(exp)) > 0) {}
                 push_latest_to_subscribers(epfd);
+            }
+            // 【分支 C2】心跳超时扫描定时器到点
+            else if (fd == hb_fd)
+            {
+                uint64_t exp;
+                while (read(hb_fd, &exp, sizeof(exp)) > 0) {}
+                check_heartbeats(epfd);
             }
             // 【分支 D】worker 结果队列有响应要发
             else if (fd == g_result_eventfd)
@@ -611,6 +757,7 @@ int main()
                             }
                             memcpy(ctx->recv_buf + ctx->buf_len, buf, len);
                             ctx->buf_len += len;
+                            ctx->last_active = time(NULL);   // 收到任何字节都算「活着」
 
                             int offset = 0;
                             while (ctx->buf_len - offset > 0)
@@ -671,7 +818,31 @@ int main()
                                         cJSON_Delete(ack);
                                         if (ctrl) cJSON_Delete(ctrl);
                                     }
-                                    else
+                                    else if (type == TYPE_HEARTBEAT)
+                                    {
+                                        // 客户端心跳：单向存活信号，last_active 已在上方刷新，无需回包
+                                        printf("【心跳】fd=%d 收到心跳\n", fd);
+                                    }
+                                    else if (type == TYPE_SET_THRESHOLD)
+                                    {
+                                        // 设置告警阈值：{"temp":30.5,"hum":70.0}
+                                        cJSON *t = cJSON_Parse(json_payload);
+                                        if (t)
+                                        {
+                                            cJSON *tp = cJSON_GetObjectItem(t, "temp");
+                                            cJSON *hp = cJSON_GetObjectItem(t, "hum");
+                                            if (tp) g_alarm_temp_high = tp->valuedouble;
+                                            if (hp) g_alarm_hum_high  = hp->valuedouble;
+                                            cJSON_Delete(t);
+                                        }
+                                        char ack[128];
+                                        snprintf(ack, sizeof(ack), "{\"ok\":\"threshold\",\"temp\":%.1f,\"hum\":%.1f}",
+                                                 g_alarm_temp_high, g_alarm_hum_high);
+                                        send_frame(fd, TYPE_SET_THRESHOLD, ack, epfd);
+                                        printf("【阈值】fd=%d 更新告警阈值 temp=%.1f hum=%.1f\n",
+                                               fd, g_alarm_temp_high, g_alarm_hum_high);
+                                    }
+                                    else if (type == TYPE_QUERY_LATEST || type == TYPE_QUERY_HISTORY)
                                     {
                                         QueryTaskArgs *args = (QueryTaskArgs *)malloc(sizeof(QueryTaskArgs));
                                         if (args != NULL)
@@ -683,6 +854,10 @@ int main()
                                             args->query[sizeof(args->query) - 1] = '\0';
                                             threadpool_add_task(pool, background_db_query, args);
                                         }
+                                    }
+                                    else
+                                    {
+                                        printf("【网络】fd=%d 收到未知类型帧 type=%d，忽略\n", fd, type);
                                     }
                                     offset += res;
                                 }
@@ -706,20 +881,14 @@ int main()
                         }
                         else if (len == 0)
                         {
-                            epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-                            close(fd);
-                            free_client(ctx);
-                            printf("【网络】客户端 fd=%d 断开\n", fd);
+                            disconnect_client(ctx, epfd, "对端关闭");
                             break;
                         }
                         else
                         {
                             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                             if (errno == EINTR) continue;
-                            epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-                            close(fd);
-                            free_client(ctx);
-                            printf("【网络】客户端 fd=%d 出错断开\n", fd);
+                            disconnect_client(ctx, epfd, "读出错");
                             break;
                         }
                     }
@@ -744,8 +913,10 @@ int main()
 
     db_close();
     serial_close();
+    mqtt_cleanup();
     if (g_result_eventfd >= 0) close(g_result_eventfd);
     if (timer_fd >= 0) close(timer_fd);
+    if (hb_fd >= 0) close(hb_fd);
     close(epfd);
     close(listen_fd);
     printf("=== 网关已干净退出 ===\n");

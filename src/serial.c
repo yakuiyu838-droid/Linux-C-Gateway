@@ -49,7 +49,7 @@ int serial_read(char *buffer, int max_len)
     if (serial_fd < 0) return -1;
     int len = read(serial_fd, buffer, max_len - 1);
     if (len > 0) buffer[len] = '\0';
-    return len; // 👈 确保有这个 return
+    return len; 
 }
 void serial_close() 
 {

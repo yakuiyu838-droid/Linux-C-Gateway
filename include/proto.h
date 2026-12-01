@@ -22,6 +22,9 @@
 #define TYPE_HEARTBEAT     0x05  // 心跳 / 应答
 #define TYPE_SUBSCRIBE     0x06  // 订阅周期推送（客户端 -> 网关）
 #define TYPE_SUBSCRIBE_STOP 0x07 // 取消订阅（客户端 -> 网关）
+#define TYPE_ALARM         0x08  // 阈值告警广播（网关 -> 全体客户端）
+#define TYPE_EVENT         0x09  // 上下线等系统事件广播（网关 -> 全体客户端）
+#define TYPE_SET_THRESHOLD 0x0A  // 设置告警阈值（客户端 -> 网关，网关回 ack 也用这个类型）
 
 // payload 上限（超出视为异常帧，防止缓冲区溢出）
 #define MAX_PAYLOAD 1024
